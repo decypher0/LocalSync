@@ -86,6 +86,22 @@ test("busy disables everything, and errors split on their first non-empty line",
 
 test("the Replace choice says it can't be undone, even by rolling back", () => {
   assert.equal(UpdateFlow.REPLACE_WARNING, "This can't be undone, even by rolling back.");
-  const src = require("fs").readFileSync(require("path").join(__dirname, "update-flow.js"), "utf8");
-  assert.match(src, /Replace with sender's database \(my local data is lost\)\. \$\{escapeHtml\(UpdateFlow\.REPLACE_WARNING\)\}/, "shown on the Replace option");
+  const m = UpdateFlow.panelModel(session({ update: { db_changed: true, previous_running: true } }));
+  assert.equal(m.db.replace, `Replace with sender's database (my local data is lost). ${UpdateFlow.REPLACE_WARNING}`, "shown on the Replace option");
+});
+
+test("an update from another branch says so and always asks about the database, which it never loses", () => {
+  const u = { db_changed: false, ask_db: true, previous_running: true, branch_switches: [{ folder: "app", from: "A", to: "B" }] };
+  const m = UpdateFlow.panelModel(session({ update: u }));
+  assert.deepEqual(m.branches, ["branch changed: A → B"]);
+  assert.match(m.branchNote, /replaces this one/);
+  assert.equal(m.askDb, true, "asked even though the dump didn't change");
+  assert.equal(m.choice, "keep", "keep is the default");
+  assert.match(m.db.keep, /copy/);
+  assert.doesNotMatch(m.db.replace, /can't be undone/, "the previous data stays for rolling back");
+  assert.equal(UpdateFlow.dbChoice(u, "replace"), "replace");
+
+  const rewritten = UpdateFlow.branchLines({ branch_switches: [{ folder: "a", from: "main", to: "main" }, { folder: "b", from: "x", to: "y" }] });
+  assert.deepEqual(rewritten, ["a: the history of main was rewritten", "b: branch changed: x → y"]);
+  assert.deepEqual(UpdateFlow.panelModel(session({ update: { db_changed: false } })).branches, [], "an ordinary update has no banner");
 });

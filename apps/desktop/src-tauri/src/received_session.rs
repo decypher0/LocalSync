@@ -144,6 +144,52 @@ pub struct PendingUpdate {
     /// down, so Roll back brings it back up.
     #[serde(default)]
     pub previous_was_running: bool,
+    /// The folders the sender moved to another branch (or whose history it
+    /// rewrote) since the previous version: the update replaces that copy
+    /// rather than building on it. Apply then always asks about the database,
+    /// and keeping the data runs the new version on a copy of it, so Roll
+    /// back finds it as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_switches: Vec<FolderBranchSwitch>,
+}
+
+/// One folder's branch switch, as the manifest names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderBranchSwitch {
+    /// `FolderInfo::name`.
+    pub folder: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl PendingUpdate {
+    /// Apply asks whether to keep this device's data: the sender's dump
+    /// changed, or the update comes from another branch.
+    pub fn asks_db(&self) -> bool {
+        !self.previous.db_volume.is_empty() && (self.db_changed || !self.branch_switches.is_empty())
+    }
+}
+
+/// The volume a branch-switch update keeping the receiver's data runs on: a
+/// copy of `previous`, named after it and the new version so applying the same
+/// update again reuses the name. A `localsync-db-` name, so the Storage view
+/// counts and cleans it like any other.
+pub fn copy_volume_name(previous: &str, new_commit: &str) -> String {
+    hashed_volume_name("copy", previous, new_commit)
+}
+
+/// The volume a branch-switch update replacing the receiver's data runs on:
+/// new and empty, so the sender's dump is imported - never the previous
+/// version's volume, even when the dump is the same one, which Roll back needs.
+pub fn fresh_volume_name(db_seed_hash: &str, new_commit: &str) -> String {
+    hashed_volume_name("fresh", db_seed_hash, new_commit)
+}
+
+fn hashed_volume_name(kind: &str, a: &str, b: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{kind}\n{a}\n{b}").as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("localsync-db-{hex}")
 }
 
 /// The answer to "the sender's database changed": keep this device's data
@@ -176,6 +222,12 @@ pub enum UpdateVolume {
     /// The new version's own volume, emptied first so its dump is imported
     /// fresh.
     Fresh,
+    /// A branch switch keeping the receiver's data: `to`, a copy of `from`
+    /// (the previous version's volume, left as it is).
+    Copy { from: String, to: String },
+    /// A branch switch replacing the receiver's data: this new, emptied
+    /// volume, so the dump is imported and the previous volume is untouched.
+    FreshNamed(String),
 }
 
 /// What one received snapshot says about the version it carries -
@@ -194,6 +246,8 @@ pub struct Arrival {
     /// The sender's name in this device's known peers, empty if it isn't one.
     pub sender_name: String,
     pub received_at: String,
+    /// `FolderInfo::branch_switch` of each folder that has one.
+    pub branch_switches: Vec<FolderBranchSwitch>,
 }
 
 impl Arrival {
@@ -217,6 +271,14 @@ impl Arrival {
                 .collect(),
             sender_name,
             received_at,
+            branch_switches: manifest
+                .folders
+                .iter()
+                .filter_map(|f| {
+                    let b = f.branch_switch.as_ref()?;
+                    Some(FolderBranchSwitch { folder: f.name.clone(), from: b.from.clone(), to: b.to.clone() })
+                })
+                .collect(),
         }
     }
 }
@@ -311,7 +373,18 @@ impl ReceivedSession {
     /// ran.
     pub fn land_update(&mut self, arrival: Arrival) {
         if self.pending_update.is_none() && !self.compose_dir.is_empty() {
-            self.pending_update = Some(PendingUpdate { previous: self.current_version(), db_changed: false, previous_was_running: false });
+            self.pending_update =
+                Some(PendingUpdate { previous: self.current_version(), db_changed: false, previous_was_running: false, branch_switches: Vec::new() });
+        }
+        // An update replacing one still waiting is a switch from what ran:
+        // from the earlier switch's branch, to this one's.
+        if let Some(p) = &mut self.pending_update {
+            for new in &arrival.branch_switches {
+                match p.branch_switches.iter_mut().find(|b| b.folder == new.folder) {
+                    Some(old) => old.to = new.to.clone(),
+                    None => p.branch_switches.push(new.clone()),
+                }
+            }
         }
         self.record_update(arrival.snapshot_id.clone(), arrival.git_commit.clone(), String::new(), arrival.received_at.clone());
         if !arrival.title.is_empty() {
@@ -376,6 +449,12 @@ impl ReceivedSession {
         let Some(p) = &self.pending_update else { return UpdateVolume::Default };
         if p.previous.db_volume.is_empty() {
             return UpdateVolume::Default;
+        }
+        if !p.branch_switches.is_empty() {
+            return match choice {
+                DbChoice::Keep => UpdateVolume::Copy { from: p.previous.db_volume.clone(), to: copy_volume_name(&p.previous.db_volume, &self.git_commit) },
+                DbChoice::Replace => UpdateVolume::FreshNamed(fresh_volume_name(&self.db_seed_hash, &self.git_commit)),
+            };
         }
         if p.db_changed && choice == DbChoice::Replace {
             return UpdateVolume::Fresh;
@@ -530,7 +609,50 @@ mod tests {
             databases: vec![ReceivedDatabase { engine: "mysql".into(), schema: "appdb".into() }],
             sender_name: "Alice".into(),
             received_at: format!("2026-01-02T00:00:{}Z", commit.len()),
+            branch_switches: Vec::new(),
         }
+    }
+
+    fn switched(commit: &str, db_seed_hash: &str, from: &str, to: &str) -> Arrival {
+        Arrival {
+            branch_switches: vec![FolderBranchSwitch { folder: "xusom-admin".into(), from: from.into(), to: to.into() }],
+            ..arrival(commit, Some("p1"), db_seed_hash)
+        }
+    }
+
+    #[test]
+    fn a_branch_switch_always_asks_and_never_touches_the_previous_volume() {
+        // Same dump: an ordinary update wouldn't ask.
+        let mut s = ran_session();
+        s.land_update(switched("cafef00d", "h1", "A", "B"));
+        let p = s.pending_update.clone().unwrap();
+        assert!(!p.db_changed && p.asks_db(), "a switch asks even when the dump is the same");
+        let copy = copy_volume_name("localsync-db-h1", "cafef00d");
+        assert_eq!(s.update_volume(DbChoice::Keep), UpdateVolume::Copy { from: "localsync-db-h1".into(), to: copy.clone() });
+        let fresh = fresh_volume_name("h1", "cafef00d");
+        assert_eq!(s.update_volume(DbChoice::Replace), UpdateVolume::FreshNamed(fresh.clone()));
+        assert_ne!(fresh, "localsync-db-h1", "replacing never empties the volume Roll back returns to");
+        assert!(copy.starts_with("localsync-db-") && copy[13..].bytes().all(|b| b.is_ascii_alphanumeric()), "a name the Storage view counts");
+        assert_eq!(copy, copy_volume_name("localsync-db-h1", "cafef00d"), "the same update reuses its copy's name");
+
+        // Roll back: the previous version is back on its own volume.
+        s.roll_back();
+        assert_eq!(s.db_volume, "localsync-db-h1");
+    }
+
+    #[test]
+    fn a_second_update_keeps_the_switch_from_what_ran() {
+        let mut s = ran_session();
+        s.land_update(switched("c1", "h1", "A", "B"));
+        s.land_update(arrival("c2", Some("p1"), "h1"));
+        let p = s.pending_update.clone().unwrap();
+        assert_eq!(p.branch_switches, vec![FolderBranchSwitch { folder: "xusom-admin".into(), from: "A".into(), to: "B".into() }], "B moved forward; A ran");
+        s.land_update(switched("c3", "h1", "B", "C"));
+        assert_eq!(s.pending_update.unwrap().branch_switches[0].to, "C");
+
+        let mut plain = ran_session();
+        plain.land_update(arrival("c1", Some("p1"), "h1"));
+        assert!(!plain.pending_update.unwrap().asks_db(), "an ordinary update with the same dump asks nothing");
     }
 
     /// A session that received `deadbeef` with dump hash `h1` and ran it on

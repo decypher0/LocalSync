@@ -622,7 +622,7 @@ pub fn pinned_volumes_in(compose_dir: &Path) -> Vec<String> {
 
 pub use compose::db_volume_name;
 pub use podman::{
-    disk_totals, image_remove, images, volume_exists, volume_remove_unused, volume_usage, DiskTotals, ImageInfo, VolumeUsage,
+    disk_totals, image_remove, images, volume_copy, volume_exists, volume_remove_unused, volume_usage, DiskTotals, ImageInfo, VolumeUsage,
 };
 
 async fn unpack_payload(payload: &[u8], dest: &Path) -> Result<()> {
@@ -934,6 +934,7 @@ mod tests {
             database_dumps: vec![],
             externals: Vec::new(),
             project_id: None,
+            delta: None,
         };
 
         let manifest_digest = Sha256::digest(serde_json::to_vec(&manifest).unwrap());

@@ -198,13 +198,62 @@ pub fn track_received_snapshot(
 /// "Holds" is the last version received - applied or still waiting - or, after
 /// a Roll back, the version rolled back to.
 pub fn held_base_commits(state: &AppState, sender_pubkey_hex: &str, project_id: &str) -> Option<Vec<String>> {
+    held_base(state, sender_pubkey_hex, project_id).map(|(_, commits)| commits)
+}
+
+/// [`held_base_commits`], with the id of the session that holds them.
+pub fn held_base(state: &AppState, sender_pubkey_hex: &str, project_id: &str) -> Option<(String, Vec<String>)> {
     let open: Vec<ReceivedSession> = state.received_sessions.lock().ok()?.values().cloned().collect();
     let saved = saved_sessions_not_open(&open);
     open.iter()
         .chain(saved.iter())
         .filter(|s| s.sender_pubkey_hex == sender_pubkey_hex && s.project_id.as_deref() == Some(project_id))
         .max_by(|a, b| a.last_received_at.cmp(&b.last_received_at))
-        .map(ReceivedSession::held_commits)
+        .map(|s| (s.id.clone(), s.held_commits()))
+}
+
+/// The whole answer to a sender's `BaseCheck`: the commits held, and whether
+/// this device keeps that version's payload, so a delta onto it can be put
+/// together here (`payload_store`).
+pub fn base_check_answer(state: &AppState, sender_pubkey_hex: &str, project_id: &str) -> (Option<Vec<String>>, bool) {
+    match held_base(state, sender_pubkey_hex, project_id) {
+        Some((id, commits)) => {
+            let has_base = crate::payload_store::has(&id, &commits);
+            (Some(commits), has_base)
+        }
+        None => (None, false),
+    }
+}
+
+/// This device's copy of the payload a delta from `sender_pubkey_hex` of
+/// `project_id` builds on (`base_commits`), if it still holds that version
+/// and kept it.
+pub fn base_payload(state: &AppState, sender_pubkey_hex: &str, project_id: Option<&str>, base_commits: &[String]) -> Option<Vec<u8>> {
+    let (id, held) = held_base(state, sender_pubkey_hex, project_id?)?;
+    (held == base_commits).then(|| crate::payload_store::load(&id, &held)).flatten()
+}
+
+/// Keeps the full payload of the version that just landed on `session_id`,
+/// for the next delta, and lets go of any the session can't need any more
+/// (it keeps the version it holds and the one a pending update would roll
+/// back to). A failure is logged, never fails the receive: the sender then
+/// just sends in full next time.
+pub fn keep_received_payload(state: &AppState, session_id: &str, payload: &[u8]) {
+    let Ok(session) = get_session(state, session_id) else { return };
+    if let Err(e) = crate::payload_store::save(session_id, &session.held_commits(), payload) {
+        log::warn!("couldn't keep the payload of {session_id}'s new version ({e}); the next update comes in full");
+    }
+    prune_payloads(&session);
+}
+
+/// Lets go of every kept payload `session` can no longer need.
+fn prune_payloads(session: &ReceivedSession) {
+    let held = session.held_commits();
+    let mut keep: Vec<&[String]> = vec![&held];
+    if let Some(p) = &session.pending_update {
+        keep.push(&p.previous.folder_commits);
+    }
+    crate::payload_store::keep_only(&session.id, &keep);
 }
 
 /// Every received session is kept on disk from the moment it exists and
@@ -273,8 +322,14 @@ pub struct ReceivedSessionView {
 /// What the receiver page needs of a [`crate::received_session::PendingUpdate`].
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateView {
-    /// The sender's database changed: ask whether to keep this device's data.
+    /// The sender's database changed.
     pub db_changed: bool,
+    /// Ask whether to keep this device's data: the dump changed, or the
+    /// update comes from another branch (`PendingUpdate::asks_db`).
+    pub ask_db: bool,
+    /// Folders the sender moved to another branch (or whose history it
+    /// rewrote): the update replaces this copy rather than building on it.
+    pub branch_switches: Vec<crate::received_session::FolderBranchSwitch>,
     /// The commit of the version it replaces.
     pub previous_commit: String,
     /// That version is running (or was, when Apply took it down): Apply
@@ -320,6 +375,8 @@ fn build_view(state: &AppState, session: &ReceivedSession) -> Result<ReceivedSes
         .unwrap_or_else(|| session.sender_name.clone());
     let update = session.pending_update.as_ref().map(|p| UpdateView {
         db_changed: p.db_changed,
+        ask_db: p.asks_db(),
+        branch_switches: p.branch_switches.clone(),
         previous_commit: p.previous.git_commit.clone(),
         previous_running: p.previous_was_running || running,
     });
@@ -569,7 +626,8 @@ async fn apply_update_inner(state: &AppState, session_id: &str, choice: DbChoice
     let compose_dir = running.compose_dir.display().to_string();
     let db_volume = ls_containers::pinned_volumes_in(&running.compose_dir).into_iter().next().unwrap_or_default();
     state.sessions.lock().map_err(|e| e.to_string())?.insert(info.session_id.clone(), running);
-    update_session(state, session_id, |s| s.finish_update(work_dir, compose_dir, db_volume, now_rfc3339()))?;
+    let finished = update_session(state, session_id, |s| s.finish_update(work_dir, compose_dir, db_volume, now_rfc3339()))?;
+    prune_payloads(&finished);
     Ok(RunReceivedResult { id: session_id.to_string(), running: info })
 }
 
@@ -617,6 +675,21 @@ async fn bring_up_update(
             }
             None
         }
+        UpdateVolume::Copy { from, to } => {
+            // The previous version is stopped above, so its volume is idle.
+            ls_containers::volume_copy(&from, &to)
+                .await
+                .map_err(|e| format!("Couldn't copy your database for the new version: {e:#}"))?;
+            Some(to)
+        }
+        UpdateVolume::FreshNamed(to) => {
+            if ls_containers::volume_exists(&to).await.unwrap_or(false) {
+                ls_containers::volume_remove_unused(&to)
+                    .await
+                    .map_err(|e| format!("Couldn't replace the database - another session may be using it: {e:#}"))?;
+            }
+            Some(to)
+        }
     };
 
     crate::storage_commands::remember_work_dirs([work_dir]);
@@ -646,6 +719,7 @@ pub async fn rollback_received_update(state: State<'_, AppState>, session_id: St
     let restored = update_session(&state, &session_id, |s| {
         s.roll_back();
     })?;
+    prune_payloads(&restored);
     // The update's snapshot can't be run from this session any more.
     state.verified.lock().map_err(|e| e.to_string())?.remove(&session.snapshot_id);
 
@@ -769,7 +843,9 @@ pub async fn discard_received_session(state: State<'_, AppState>, session_id: St
 /// Deletes a saved received session's stored copy.
 #[tauri::command]
 pub fn delete_saved_received_session(session_id: String) -> Result<(), String> {
-    crate::session_history::remove(&session_id)
+    crate::session_history::remove(&session_id)?;
+    crate::payload_store::remove_session(&session_id);
+    Ok(())
 }
 
 /// Re-opens a saved received session: loads it and files it back into

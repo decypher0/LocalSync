@@ -63,19 +63,50 @@ async fn current_state(session: &ProjectSession) -> Result<Vec<(FolderCommit, Ve
         let path = f.path.clone();
         let selection = session.new_file_selection(&f.path);
         let refs = f.externals.clone();
-        let (commit, tree, new_files, externals) = tauri::async_runtime::spawn_blocking(move || {
+        let (commit, tree, new_files, externals, (head, branch)) = tauri::async_runtime::spawn_blocking(move || {
             let root = Path::new(&path);
             let new_files = ls_snapshot::new_files(root, &selection)?;
             let commit = ls_snapshot::snapshot_commit_of(root, &new_files)?;
             let tree = ls_snapshot::folder_tree(root, &commit).ok();
-            anyhow::Ok((commit, tree, new_files, crate::externals::externals_fingerprints(&refs)))
+            anyhow::Ok((commit, tree, new_files, crate::externals::externals_fingerprints(&refs), head_and_branch(root)))
         })
         .await
         .map_err(|e| format!("git task panicked: {e}"))?
         .map_err(|e| format!("reading the current commit of {}: {e:#}", f.path))?;
-        out.push((FolderCommit { path: f.path.clone(), commit, dump: dump_fingerprint(f), tree, externals }, new_files));
+        out.push((FolderCommit { path: f.path.clone(), commit, dump: dump_fingerprint(f), tree, externals, head, branch }, new_files));
     }
     Ok(out)
+}
+
+/// The folder's real HEAD commit and its checked-out branch, each `None`
+/// if git can't say (recorded on a marker, so a later push can tell a
+/// branch switch from moving forward).
+fn head_and_branch(root: &Path) -> (Option<String>, Option<String>) {
+    (ls_snapshot::head_commit(root).ok(), ls_snapshot::current_branch(root).ok())
+}
+
+/// Per folder (session order): whether `current` moved to another branch,
+/// or rewrote its history, since what `device` last received
+/// (`project_session::branch_switch`). `None` for a folder that device never
+/// received, or that moved forward.
+async fn branch_switches(session: &ProjectSession, device: &str, current: &[FolderCommit]) -> Vec<Option<ls_snapshot::BranchSwitch>> {
+    let marker = session.device(device).and_then(|d| d.marker.clone());
+    let mut out = Vec::with_capacity(current.len());
+    for now in current {
+        let Some(sent) = marker.as_ref().and_then(|m| m.commits.iter().find(|c| c.path == now.path)).cloned() else {
+            out.push(None);
+            continue;
+        };
+        let now = now.clone();
+        let switch = tauri::async_runtime::spawn_blocking(move || {
+            let root = Path::new(&now.path);
+            crate::project_session::branch_switch(&sent, &now, |a, b| ls_snapshot::is_ancestor(root, a, b))
+        })
+        .await
+        .unwrap_or(None);
+        out.push(switch);
+    }
+    out
 }
 
 /// Size and modified time of the folder's dump file - changes whenever the
@@ -94,15 +125,22 @@ fn dump_fingerprint(f: &FolderPlanDto) -> Option<String> {
     Some(format!("{}:{modified}", meta.len()))
 }
 
-fn artifact_key(session_id: &str, parents: &[Option<String>]) -> String {
+fn artifact_key(session_id: &str, parents: &[Option<String>], switches: &[Option<ls_snapshot::BranchSwitch>]) -> String {
     let parts: Vec<&str> = parents.iter().map(|p| p.as_deref().unwrap_or("-")).collect();
-    format!("{session_id}|{}", parts.join(","))
+    let mut key = format!("{session_id}|{}", parts.join(","));
+    // A manifest that names a branch switch is another artifact.
+    if switches.iter().any(Option::is_some) {
+        let named: Vec<String> = switches.iter().map(|s| s.as_ref().map_or("-".into(), |s| format!("{}>{}", s.from, s.to))).collect();
+        key.push_str(&format!("|{}", named.join(",")));
+    }
+    key
 }
 
 async fn build_artifact(
     state: &AppState,
     session: &ProjectSession,
     parents: &[Option<String>],
+    switches: &[Option<ls_snapshot::BranchSwitch>],
 ) -> Result<CachedArtifact, String> {
     let folders = &session.folders;
     let (specs, dumps) = plan_to_snapshot_inputs(folders, parents)?;
@@ -112,6 +150,7 @@ async fn build_artifact(
     let options = ls_snapshot::SnapshotOptions {
         project_id: Some(session.id.clone()),
         new_files: folders.iter().map(|f| session.new_file_selection(&f.path)).collect(),
+        branch_switches: switches.to_vec(),
     };
     state.artifact_builds.fetch_add(1, Ordering::SeqCst);
     let snapshot =
@@ -124,12 +163,17 @@ async fn build_artifact(
     let commits = folders
         .iter()
         .zip(snapshot.manifest.folders.iter())
-        .map(|(f, info)| FolderCommit {
-            path: f.path.clone(),
-            commit: info.git_commit.clone(),
-            dump: dump_fingerprint(f),
-            tree: ls_snapshot::folder_tree(Path::new(&f.path), &info.git_commit).ok(),
-            externals: crate::externals::externals_fingerprints(&f.externals),
+        .map(|(f, info)| {
+            let (head, branch) = head_and_branch(Path::new(&f.path));
+            FolderCommit {
+                path: f.path.clone(),
+                commit: info.git_commit.clone(),
+                dump: dump_fingerprint(f),
+                tree: ls_snapshot::folder_tree(Path::new(&f.path), &info.git_commit).ok(),
+                externals: crate::externals::externals_fingerprints(&f.externals),
+                head,
+                branch,
+            }
         })
         .collect();
     let bytes = tauri::async_runtime::spawn_blocking(move || serde_json::to_vec(&snapshot))
@@ -152,7 +196,7 @@ async fn ensure_artifact(
         Some(device) => session.parent_commits_for(device),
         None => vec![None; session.folders.len()],
     };
-    Ok(ensure_artifact_against(state, session, parents).await?.0)
+    Ok(ensure_artifact_against(state, session, parents, &[]).await?.0)
 }
 
 /// [`ensure_artifact`] diffing each folder against `parents`, and the
@@ -165,26 +209,27 @@ async fn ensure_artifact_against(
     state: &AppState,
     session: &ProjectSession,
     parents: Vec<Option<String>>,
+    switches: &[Option<ls_snapshot::BranchSwitch>],
 ) -> Result<(Arc<CachedArtifact>, Vec<Option<String>>), String> {
     let current = current_commits(session).await?;
     let parents = existing_parents(session, parents).await;
-    let key = artifact_key(&session.id, &parents);
+    let key = artifact_key(&session.id, &parents, switches);
     if let Some(cached) = state.artifacts.lock().map_err(|e| e.to_string())?.get(&key) {
         if cached.commits == current {
             return Ok((cached.clone(), parents));
         }
     }
-    let (built, parents) = match build_artifact(state, session, &parents).await {
-        Ok(a) => (a, parents),
+    let (built, parents, switches) = match build_artifact(state, session, &parents, switches).await {
+        Ok(a) => (a, parents, switches),
         Err(e) if parents.iter().any(Option::is_some) => {
             log::warn!("ensure_artifact: diff against the device's marker failed ({e}); using a full diff instead");
             let full = vec![None; session.folders.len()];
-            (build_artifact(state, session, &full).await?, full)
+            (build_artifact(state, session, &full, &[]).await?, full, &[][..])
         }
         Err(e) => return Err(e),
     };
     let built = Arc::new(built);
-    state.artifacts.lock().map_err(|e| e.to_string())?.insert(artifact_key(&session.id, &parents), built.clone());
+    state.artifacts.lock().map_err(|e| e.to_string())?.insert(artifact_key(&session.id, &parents, switches), built.clone());
     Ok((built, parents))
 }
 
@@ -213,17 +258,24 @@ async fn existing_parents(session: &ProjectSession, parents: Vec<Option<String>>
 /// (`ControlMessage::BaseCheck`) and decides whether a diff against
 /// `parents` is any use to it. No answer in [`BASE_CHECK_TIMEOUT`] (an older
 /// receiver) counts as "unknown": the full snapshot goes.
-async fn check_receiver_base(conn: &ls_net::DataChannelConn, project_id: &str, parents: &[Option<String>]) -> PushBase {
+///
+/// Also returns whether the receiver keeps that version's payload (so a delta
+/// onto it can be put together there), and the commits it holds.
+async fn check_receiver_base(conn: &ls_net::DataChannelConn, project_id: &str, parents: &[Option<String>]) -> (PushBase, bool, Option<Vec<String>>) {
     let sender_pubkey_hex = match ls_snapshot::sender_pubkey_hex() {
         Ok(key) => key,
         Err(e) => {
             log::warn!("send_project_session: couldn't read this device's sender key ({e:#}); sending in full");
-            return PushBase::Full(FULL_NO_ANSWER);
+            return (PushBase::Full(FULL_NO_ANSWER), false, None);
         }
     };
     let ask = ls_net::ControlMessage::BaseCheck { project_id: project_id.to_string(), sender_pubkey_hex };
+    let mut has_base = false;
     let answer = match ls_net::request_control(conn, &ask, BASE_CHECK_TIMEOUT).await {
-        Ok(Some(ls_net::ControlMessage::BaseCheckResponse { commits })) => Some(commits),
+        Ok(Some(ls_net::ControlMessage::BaseCheckResponse { commits, has_base: kept })) => {
+            has_base = kept;
+            Some(commits)
+        }
         Ok(Some(other)) => {
             log::warn!("send_project_session: unexpected reply to BaseCheck: {other:?}");
             None
@@ -237,7 +289,8 @@ async fn check_receiver_base(conn: &ls_net::DataChannelConn, project_id: &str, p
             None
         }
     };
-    push_base(parents, answer.as_ref().map(|commits| commits.as_deref()))
+    let held = answer.clone().flatten();
+    (push_base(parents, answer.as_ref().map(|commits| commits.as_deref())), has_base, held)
 }
 
 // ---------- what the frontend sees ----------
@@ -277,7 +330,7 @@ pub struct ProjectSessionView {
 }
 
 fn base_artifact(state: &AppState, session: &ProjectSession) -> Option<Arc<CachedArtifact>> {
-    let key = artifact_key(&session.id, &vec![None; session.folders.len()]);
+    let key = artifact_key(&session.id, &vec![None; session.folders.len()], &[]);
     state.artifacts.lock().ok()?.get(&key).cloned()
 }
 
@@ -436,6 +489,10 @@ pub struct FolderChanges {
     /// Files from outside the project (Setup's "Files outside the project")
     /// added, edited or dropped since the last send.
     pub externals: Vec<ExternalChange>,
+    /// The folder is on another branch than what the device last received,
+    /// or its history was rewritten: a push replaces the device's copy
+    /// (`project_session::branch_switch`).
+    pub branch_switch: Option<ls_snapshot::BranchSwitch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -534,9 +591,16 @@ pub async fn project_changes(state: State<'_, AppState>, session_id: String) -> 
     for (now, new_files) in current {
         let sent = marker.as_ref().and_then(|m| m.commits.iter().find(|c| c.path == now.path)).cloned();
         let Some(sent) = sent else {
-            folders.push(FolderChanges { files: new_file_lines(&new_files), dump_changed: false, not_sent: true, base_gone: false, externals: vec![], path: now.path });
+            folders.push(FolderChanges { files: new_file_lines(&new_files), dump_changed: false, not_sent: true, base_gone: false, externals: vec![], branch_switch: None, path: now.path });
             continue;
         };
+        let (sent_c, now_c) = (sent.clone(), now.clone());
+        let branch_switch = tauri::async_runtime::spawn_blocking(move || {
+            let root = Path::new(&now_c.path);
+            crate::project_session::branch_switch(&sent_c, &now_c, |a, b| ls_snapshot::is_ancestor(root, a, b))
+        })
+        .await
+        .unwrap_or(None);
         let (root, from, to) = (now.path.clone(), sent.commit.clone(), now.commit.clone());
         let listed = if from == to {
             Ok(Some(Vec::new()))
@@ -560,6 +624,7 @@ pub async fn project_changes(state: State<'_, AppState>, session_id: String) -> 
             not_sent: false,
             base_gone,
             externals: external_changes(&sent.externals, &now.externals, session.folders.iter().find(|f| f.path == now.path).map_or(&[], |f| &f.externals)),
+            branch_switch,
             path: now.path,
         });
     }
@@ -632,7 +697,51 @@ pub struct SendResult {
     /// (`project_session::FULL_*`, e.g. "the receiver had a different
     /// version") - for the sender to show. `None` otherwise.
     pub full_reason: Option<String>,
+    /// The push carried only the files that changed; the receiver reused its
+    /// copy of the rest. `None` for a send that carried everything.
+    pub changed_only: Option<ChangedOnly>,
     pub view: ProjectSessionView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ChangedOnly {
+    /// Files the push carried.
+    pub sent_files: usize,
+    /// Files the receiver took from its copy of the previous version.
+    pub unchanged_files: usize,
+}
+
+/// The artifact as a delta onto the version whose payload index is `base`
+/// (`ls_snapshot::make_delta`), serialized for the wire, with how many files
+/// it carries and how many it leaves to the receiver.
+async fn delta_bytes(artifact: Arc<CachedArtifact>, base: Vec<ls_snapshot::CarriedEntry>, held: Vec<String>) -> Result<(Vec<u8>, usize, usize), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let full: ls_snapshot::Snapshot = serde_json::from_slice(&artifact.bytes).map_err(|e| e.to_string())?;
+        let total = ls_snapshot::payload_index(&full.payload).map_err(|e| format!("{e:#}"))?.len();
+        let delta = ls_snapshot::make_delta(&full, &base, held).map_err(|e| format!("{e:#}"))?;
+        let unchanged = delta.manifest.delta.as_ref().map_or(0, |d| d.carried.len());
+        let bytes = serde_json::to_vec(&delta).map_err(|e| e.to_string())?;
+        Ok((bytes, total - unchanged, unchanged))
+    })
+    .await
+    .map_err(|e| format!("delta task panicked: {e}"))?
+}
+
+/// Keeps the index of `artifact`'s payload as what `device_key` now holds. A
+/// failure only means the next push to it carries everything.
+async fn remember_sent_index(session_id: &str, device_key: &str, artifact: Arc<CachedArtifact>) {
+    let (session_id, device_key) = (session_id.to_string(), device_key.to_string());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let full: ls_snapshot::Snapshot = serde_json::from_slice(&artifact.bytes).map_err(|e| e.to_string())?;
+        let entries = ls_snapshot::payload_index(&full.payload).map_err(|e| format!("{e:#}"))?;
+        crate::sent_index::save(&session_id, &device_key, &crate::sent_index::SentIndex { snapshot_id: artifact.snapshot_id.clone(), entries })
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("couldn't keep the index of what was sent ({e}); the next push carries everything"),
+        Err(e) => log::warn!("index task panicked: {e}"),
+    }
 }
 
 /// One transfer: connect, (optionally) get the recipient's consent, send the
@@ -658,7 +767,14 @@ pub async fn send_project_session<R: tauri::Runtime>(
         None => vec![None; session.folders.len()],
     };
     let wanted_diff = wanted.iter().any(Option::is_some);
-    let (mut artifact, parents) = ensure_artifact_against(&state, &session, wanted).await?;
+    // A send to a device that has the project, from another branch (or a
+    // rewritten history), says so in the manifest, so the receiver's review
+    // and its database question can - Send again lands there as an update too.
+    let mut switches = match known_key {
+        Some(device) => branch_switches(&session, device, &current_commits(&session).await?).await,
+        None => Vec::new(),
+    };
+    let (mut artifact, parents) = ensure_artifact_against(&state, &session, wanted, &switches).await?;
     let diffed = parents.iter().any(Option::is_some);
     let mut full_reason = (wanted_diff && !diffed).then(|| FULL_BASE_GONE.to_string());
     let device_key = request
@@ -669,7 +785,7 @@ pub async fn send_project_session<R: tauri::Runtime>(
     if let Some(k) = since {
         if session.is_up_to_date(k, &artifact.commits) {
             let view = build_view(&state, &session, Some(&artifact.commits));
-            return Ok(SendResult { snapshot_id: artifact.snapshot_id.clone(), device_key, up_to_date: true, full_reason: None, view });
+            return Ok(SendResult { snapshot_id: artifact.snapshot_id.clone(), device_key, up_to_date: true, full_reason: None, changed_only: None, view });
         }
     }
 
@@ -684,18 +800,49 @@ pub async fn send_project_session<R: tauri::Runtime>(
         await_recipient_consent(&conn, request.sender_name.clone()).await?;
     }
     let _ = app.emit("receiver-connecting", ReceiverJoined { session_id: request.room_code.clone() });
-    crate::commands::check_peer_version(&conn).await?;
+    let protocol = crate::commands::check_peer_version(&conn).await?;
+    if protocol < ls_net::PROTOCOL_DELTA && switches.iter().any(Option::is_some) {
+        // An older receiver can't read a manifest that names a branch switch.
+        switches.clear();
+        artifact = ensure_artifact_against(&state, &session, parents.clone(), &switches).await?.0;
+    }
+    // What goes over the wire: the artifact, or - when the receiver holds the
+    // version this device last sent it, keeps its payload, and this device
+    // kept that payload's index - only the files that changed since.
+    let mut changed_only: Option<ChangedOnly> = None;
+    let mut wire: Option<Vec<u8>> = None;
     if diffed {
-        if let PushBase::Full(reason) = check_receiver_base(&conn, &session.id, &parents).await {
-            log::info!("send_project_session: sending {} in full: {reason}", session.id);
-            artifact = ensure_artifact(&state, &session, None).await?;
-            full_reason = Some(reason.to_string());
+        let (base, has_base, held) = check_receiver_base(&conn, &session.id, &parents).await;
+        match base {
+            PushBase::Full(reason) => {
+                log::info!("send_project_session: sending {} in full: {reason}", session.id);
+                artifact = ensure_artifact(&state, &session, None).await?;
+                full_reason = Some(reason.to_string());
+                switches.clear();
+            }
+            PushBase::Diff if has_base && protocol >= ls_net::PROTOCOL_DELTA => {
+                let marker = since.and_then(|k| session.device(k)).and_then(|d| d.marker.clone());
+                let index = marker.and_then(|m| crate::sent_index::load(&session.id, &device_key, &m.snapshot_id));
+                match (index, held) {
+                    (Some(index), Some(held)) => match delta_bytes(artifact.clone(), index.entries, held).await {
+                        Ok((bytes, sent, unchanged)) => {
+                            log::info!("send_project_session: {} sends {sent} changed file(s); {unchanged} unchanged stay on the receiver", session.id);
+                            changed_only = Some(ChangedOnly { sent_files: sent, unchanged_files: unchanged });
+                            wire = Some(bytes);
+                        }
+                        Err(e) => log::warn!("send_project_session: couldn't make an update of only what changed ({e}); sending the whole project"),
+                    },
+                    _ => log::info!("send_project_session: no record of what {device_key} last received; sending the whole project"),
+                }
+            }
+            PushBase::Diff => {}
         }
     }
+    let wire_bytes: &[u8] = wire.as_deref().unwrap_or(&artifact.bytes);
 
     let progress_id = request.room_code.clone();
     let started = std::time::Instant::now();
-    ls_net::send_payload(&conn, &artifact.bytes, |sent, total| {
+    ls_net::send_payload(&conn, wire_bytes, |sent, total| {
         let _ = app.emit("share-progress", Progress { session_id: progress_id.clone(), bytes: sent, total });
     })
     .await
@@ -704,9 +851,14 @@ pub async fn send_project_session<R: tauri::Runtime>(
     // the receiver's acknowledgement), so the connection ends here.
     drop(conn);
     let stats = crate::project_session::TransferStats {
-        bytes: artifact.bytes.len() as u64,
+        bytes: wire_bytes.len() as u64,
         duration_ms: started.elapsed().as_millis() as u64,
     };
+    // What this device now holds, for the next push to leave out. Only for a
+    // receiver that can take such a push.
+    if protocol >= ls_net::PROTOCOL_DELTA {
+        remember_sent_index(&session.id, &device_key, artifact.clone()).await;
+    }
 
     let marker = DeviceMarker {
         snapshot_id: artifact.snapshot_id.clone(),
@@ -729,6 +881,7 @@ pub async fn send_project_session<R: tauri::Runtime>(
             device_key,
             up_to_date: false,
             full_reason,
+            changed_only,
             view: build_view(&state, &session, Some(&artifact.commits)),
         });
     };
@@ -739,10 +892,12 @@ pub async fn send_project_session<R: tauri::Runtime>(
     // A per-device diff artifact has done its job (used or not); only the
     // plain one stays cached.
     if diffed {
-        state.artifacts.lock().map_err(|e| e.to_string())?.remove(&artifact_key(&session.id, &parents));
+        let plain = artifact_key(&session.id, &vec![None; session.folders.len()], &[]);
+        let prefix = format!("{}|", session.id);
+        state.artifacts.lock().map_err(|e| e.to_string())?.retain(|k, _| !k.starts_with(&prefix) || *k == plain);
     }
     let view = build_view(&state, &updated, Some(&artifact.commits));
-    Ok(SendResult { snapshot_id: artifact.snapshot_id.clone(), device_key, up_to_date: false, full_reason, view })
+    Ok(SendResult { snapshot_id: artifact.snapshot_id.clone(), device_key, up_to_date: false, full_reason, changed_only, view })
 }
 
 // ---------- Cloud drop ----------
@@ -828,7 +983,9 @@ pub fn discard_project_session(state: State<'_, AppState>, session_id: String) -
 /// Deletes a saved session's stored copy.
 #[tauri::command]
 pub fn delete_saved_project_session(session_id: String) -> Result<(), String> {
-    crate::session_history::remove(&session_id)
+    crate::session_history::remove(&session_id)?;
+    crate::sent_index::remove_session(&session_id);
+    Ok(())
 }
 
 /// Re-opens a saved session: loads it, and rebuilds its artifact from the
@@ -903,8 +1060,8 @@ mod tests {
 
     #[test]
     fn artifact_keys_separate_devices_with_different_markers() {
-        let base = artifact_key("s1", &[None, None]);
-        let push = artifact_key("s1", &[Some("abc".into()), None]);
+        let base = artifact_key("s1", &[None, None], &[]);
+        let push = artifact_key("s1", &[Some("abc".into()), None], &[]);
         assert_ne!(base, push);
         assert!(base.starts_with("s1|"));
     }

@@ -113,6 +113,24 @@ holds a different one (or no longer has the session), the whole project is
 sent instead and the result says "Sent in full (receiver had a different
 version)".
 
+When the receiver holds exactly the version it was last sent, only the files
+that changed go over the network - an unchanged database dump stays behind
+too. The result says "Sent only what changed (N files ...)". The receiver
+keeps a copy of the version it holds and puts the full project back together
+from it, checking every file it reuses, so what it runs is exactly what a
+full send would have carried. That copy is listed in Storage as **Copies kept
+for updates** and is removed with the session. Cloud drop, and a receiver on
+an older LocalSync, always get the whole project.
+
+### Pushing from another branch
+
+If you switched branches since the last send to a device (or reset or rebased
+the branch it has), **Changes since the last send** says so - for example
+"Now on branch feature; Bob has main" - and **Push update** first asks
+**Replace Bob's copy?** with **Send as replacement** / **Cancel**. Nothing is
+merged on the receiver: they get your branch exactly as it is on your side,
+and their review says "branch changed: main → feature".
+
 On the receiver, an update from the same sender for the same project lands
 on the session it already has, as **Update to review** - nothing has to be
 switched on first. After the review:
@@ -130,3 +148,11 @@ If the sender's database dump is unchanged, the receiver's database (and
 anything added to it locally) is kept. If it changed, LocalSync asks once:
 **Keep my data** (default) or **Replace with sender's database** (local data
 is lost).
+
+An update from another branch always asks, even when the dump is unchanged,
+because the new branch's code may change the database (migrations, for
+example). Either answer leaves the current database untouched, so **Roll back
+to previous version** gets it back as it was:
+
+- **Keep my data** (default) - the new version runs on a copy of it;
+- **Use the sender's database** - imported fresh into a new database.

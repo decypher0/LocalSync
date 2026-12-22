@@ -436,6 +436,9 @@ struct DiskFacts {
     exports_bytes: u64,
     stale_exports: Vec<(PathBuf, u64)>,
     logs_bytes: u64,
+    /// Copies of received versions kept so an update can carry only what
+    /// changed (`payload_store`), and the sender's record of what it sent.
+    update_copies_bytes: u64,
     other_bytes: u64,
     data_dir: Option<PathBuf>,
 }
@@ -473,7 +476,7 @@ fn disk_facts(listed: &Listed) -> DiskFacts {
     }
 
     let data_dir = app_data_dir();
-    let (mut test_runs_bytes, mut exports_bytes, mut logs_bytes, mut other_bytes) = (0, 0, 0, 0);
+    let (mut test_runs_bytes, mut exports_bytes, mut logs_bytes, mut other_bytes, mut update_copies_bytes) = (0, 0, 0, 0, 0);
     let (mut stale_test_runs, mut stale_exports) = (Vec::new(), Vec::new());
     if let Some(data) = &data_dir {
         for e in std::fs::read_dir(data).into_iter().flatten().flatten() {
@@ -506,6 +509,7 @@ fn disk_facts(listed: &Listed) -> DiskFacts {
                     }
                 }
                 "logs" => logs_bytes += dir_size(&path),
+                "received-payloads" | "sent-index" => update_copies_bytes += dir_size(&path),
                 _ => other_bytes += dir_size(&path),
             }
         }
@@ -520,6 +524,7 @@ fn disk_facts(listed: &Listed) -> DiskFacts {
         exports_bytes,
         stale_exports,
         logs_bytes,
+        update_copies_bytes,
         other_bytes,
         data_dir,
     }
@@ -628,6 +633,11 @@ async fn scan(state: &AppState) -> Result<Scan, String> {
     breakdown.push(Part { label: "Compose test runs".into(), bytes: disk.test_runs_bytes, note: String::new() });
     breakdown.push(Part { label: "Exported database dumps".into(), bytes: disk.exports_bytes, note: String::new() });
     breakdown.push(Part { label: "Logs".into(), bytes: disk.logs_bytes, note: String::new() });
+    breakdown.push(Part {
+        label: "Copies kept for updates".into(),
+        bytes: disk.update_copies_bytes,
+        note: "The version each received session holds, so an update only has to carry what changed. Deleting the session removes its copy.".into(),
+    });
     breakdown.push(Part { label: "Settings and session list".into(), bytes: disk.other_bytes, note: String::new() });
 
     let unused_bytes = unused.iter().map(|u| u.bytes).sum();

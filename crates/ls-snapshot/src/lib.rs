@@ -1,13 +1,15 @@
 mod bundle;
+mod delta;
 mod hash;
 mod sign;
 mod types;
 
 pub use bundle::{
-    changed_files, commit_exists, folder_tree, git_available, head_commit, looks_secret, new_files, run_git, snapshot_commit,
+    changed_files, commit_exists, current_branch, folder_tree, is_ancestor, git_available, head_commit, looks_secret, new_files, run_git, snapshot_commit,
     snapshot_commit_of, snapshot_commit_with, ChangedFile, NewFile, NewFileSelection, GIT_MISSING,
 };
-pub use types::{DatabaseDumpEntry, DumpSource, ExternalFile, ExternalKind, FolderInfo, GeneratedFiles, Manifest, PendingDump, ServiceDef, Snapshot};
+pub use delta::{expand_delta, make_delta, make_delta_with_key, payload_index};
+pub use types::{BranchSwitch, CarriedEntry, DeltaInfo, DatabaseDumpEntry, DumpSource, ExternalFile, ExternalKind, FolderInfo, GeneratedFiles, Manifest, PendingDump, ServiceDef, Snapshot};
 
 use anyhow::{Context, Result};
 use std::fs::File;
@@ -56,6 +58,7 @@ pub fn create_snapshot(project_root: &Path, parent_commit: Option<&str>) -> Resu
         database_dumps: Vec::new(),
         externals: Vec::new(),
         project_id: None,
+        delta: None,
     };
 
     let signature = sign::sign_manifest(&identity, &manifest, &bundle.payload)?;
@@ -179,6 +182,9 @@ pub struct SnapshotOptions {
     /// Per folder (index-aligned with `folders`; a missing entry is the
     /// default): which of its new files go in.
     pub new_files: Vec<NewFileSelection>,
+    /// Per folder (index-aligned, a missing entry is `None`): goes into
+    /// `FolderInfo::branch_switch`.
+    pub branch_switches: Vec<Option<BranchSwitch>>,
 }
 
 /// [`create_snapshot_multi_with`] with a sender session's [`SnapshotOptions`].
@@ -225,6 +231,7 @@ pub fn create_snapshot_multi_opts(
             name: label.clone(),
             git_commit: bundle.git_commit.clone(),
             git_parent_commit: f.parent_commit.clone(),
+            branch_switch: options.branch_switches.get(i).cloned().flatten(),
         });
         services.extend(bundle.services.clone());
         bundles.push((label.clone(), bundle));
@@ -313,6 +320,7 @@ pub fn create_snapshot_multi_opts(
         database_dumps,
         externals: externals.into_iter().map(|(e, _)| e).collect(),
         project_id: options.project_id.clone(),
+        delta: None,
     };
 
     let signature = sign::sign_manifest(&identity, &manifest, &payload)?;
@@ -493,7 +501,7 @@ mod tests {
             &[FolderSpec { path: root.to_path_buf(), parent_commit: Some(head.clone()) }],
             &[],
             &[],
-            &SnapshotOptions { project_id: Some("s-123".into()), new_files: vec![selection.clone()] },
+            &SnapshotOptions { project_id: Some("s-123".into()), new_files: vec![selection.clone()], ..Default::default() },
         )
         .unwrap();
         assert_eq!(snap.manifest.git_commit, commit);
