@@ -25,7 +25,7 @@ const MAX_SEND_HISTORY: usize = 50;
 /// `commit` covers uncommitted edits too (`ls_snapshot::snapshot_commit`);
 /// `dump` fingerprints the folder's database dump file, so a re-exported
 /// dump is a change to push even when no code changed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct FolderCommit {
     pub path: String,
     pub commit: String,
@@ -41,6 +41,32 @@ pub struct FolderCommit {
     /// external id: editing one is a change to push.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub externals: std::collections::BTreeMap<String, String>,
+    /// The folder's real `HEAD` commit at the time (`commit` may be a commit
+    /// LocalSync made of HEAD plus uncommitted edits): what a later send
+    /// checks the history against. `None` on markers from before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The branch checked out at the time (`ls_snapshot::current_branch`).
+    /// `None` on markers from before this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Whether `now` moved somewhere else than forward from `sent`: another
+/// branch, or the same branch with its history rewritten (`sent`'s HEAD is no
+/// longer an ancestor of `now`'s). Such an update replaces the receiver's copy
+/// rather than building on it. `None` when it moved forward, or when `sent`
+/// is from before branches were recorded. `is_ancestor(a, b)`: is `a` an
+/// ancestor of (or the same as) `b` in the folder's repository.
+pub fn branch_switch(sent: &FolderCommit, now: &FolderCommit, is_ancestor: impl Fn(&str, &str) -> bool) -> Option<ls_snapshot::BranchSwitch> {
+    let (from, to) = (sent.branch.as_ref()?, now.branch.as_ref()?);
+    if from != to {
+        return Some(ls_snapshot::BranchSwitch { from: from.clone(), to: to.clone() });
+    }
+    match (&sent.head, &now.head) {
+        (Some(a), Some(b)) if !is_ancestor(a, b) => Some(ls_snapshot::BranchSwitch { from: from.clone(), to: to.clone() }),
+        _ => None,
+    }
 }
 
 impl FolderCommit {
@@ -264,7 +290,7 @@ mod tests {
     }
 
     fn commits(pairs: &[(&str, &str)]) -> Vec<FolderCommit> {
-        pairs.iter().map(|(p, c)| FolderCommit { path: p.to_string(), commit: c.to_string(), dump: None, tree: None, externals: Default::default() }).collect()
+        pairs.iter().map(|(p, c)| FolderCommit { path: p.to_string(), commit: c.to_string(), dump: None, tree: None, externals: Default::default(), ..Default::default() }).collect()
     }
 
     fn marker(id: &str, pairs: &[(&str, &str)]) -> DeviceMarker {
@@ -317,6 +343,7 @@ mod tests {
             dump: dump.map(Into::into),
             tree: tree.map(Into::into),
             externals: Default::default(),
+            ..Default::default()
         };
         let sent = DeviceMarker { snapshot_id: "p@wt".into(), commits: vec![fc("wt1", Some("t1"), Some("10:1"))], sent_at: "2026-01-01T00:00:00Z".into() };
         s.record_send("dev-a", "Alice", sent);
@@ -335,6 +362,7 @@ mod tests {
             dump: None,
             tree: Some("t1".into()),
             externals: ext.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
         };
         s.record_send("dev-a", "Alice", DeviceMarker { snapshot_id: "p@c1".into(), commits: vec![fc(&[("x1", "fp1")])], sent_at: "2026-01-01T00:00:00Z".into() });
         assert!(s.is_up_to_date("dev-a", &[fc(&[("x1", "fp1")])]));
@@ -448,5 +476,25 @@ mod tests {
         s.record_send("dev-a", "Alice", marker("p@v1", &[("/a", "a1"), ("/b", "b1")]));
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ProjectSession>(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn another_branch_or_a_rewritten_history_is_a_branch_switch() {
+        let fc = |branch: Option<&str>, head: Option<&str>| FolderCommit {
+            path: "/a".into(),
+            commit: "c".into(),
+            branch: branch.map(Into::into),
+            head: head.map(Into::into),
+            ..Default::default()
+        };
+        // h1 -> h2 on main; h9 is on another line of history.
+        let ancestor = |a: &str, b: &str| a == b || (a == "h1" && b == "h2");
+        let sw = |from: &str, to: &str| Some(ls_snapshot::BranchSwitch { from: from.into(), to: to.into() });
+
+        assert_eq!(branch_switch(&fc(Some("main"), Some("h1")), &fc(Some("main"), Some("h2")), ancestor), None, "moved forward");
+        assert_eq!(branch_switch(&fc(Some("main"), Some("h1")), &fc(Some("main"), Some("h1")), ancestor), None, "same commit");
+        assert_eq!(branch_switch(&fc(Some("A"), Some("h1")), &fc(Some("B"), Some("h2")), ancestor), sw("A", "B"), "another branch, even one built on A");
+        assert_eq!(branch_switch(&fc(Some("main"), Some("h2")), &fc(Some("main"), Some("h9")), ancestor), sw("main", "main"), "reset or rebased");
+        assert_eq!(branch_switch(&fc(None, None), &fc(Some("B"), Some("h2")), ancestor), None, "a marker from before branches were recorded");
     }
 }

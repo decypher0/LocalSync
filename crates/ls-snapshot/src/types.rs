@@ -88,6 +88,30 @@ pub struct Manifest {
     /// left out of the JSON when `None` so their signed bytes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Set when the payload carries only what changed since a version the
+    /// receiver already holds: see [`DeltaInfo`]. `None` (and left out of the
+    /// JSON) for a payload that carries everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<DeltaInfo>,
+}
+
+/// A payload with only the entries that changed since a version the
+/// receiver holds (`base_commits`, `Manifest::folders` order). Every other
+/// entry of the full payload is in `carried`: the receiver copies it from
+/// its own copy of that version, after checking its sha256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DeltaInfo {
+    pub base_commits: Vec<String>,
+    pub carried: Vec<CarriedEntry>,
+}
+
+/// One file of the full payload that a delta payload leaves out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CarriedEntry {
+    /// Its path inside the payload.
+    pub path: String,
+    /// sha256 hex of its content (for a symlink, of its target).
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +147,21 @@ pub struct FolderInfo {
     pub name: String,
     pub git_commit: String,
     pub git_parent_commit: Option<String>,
+    /// Set on an update when the sender's folder is on another branch than
+    /// the version the receiver holds, or that branch's history was rewritten
+    /// (reset, rebase): the update replaces the receiver's copy rather than
+    /// building on it. Left out of the JSON when `None`, so a snapshot
+    /// without one keeps the signed bytes an older receiver expects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_switch: Option<BranchSwitch>,
+}
+
+/// From which branch to which a folder moved between two sends. `from ==
+/// to` means the same branch with its history rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BranchSwitch {
+    pub from: String,
+    pub to: String,
 }
 
 /// Round 17 only ever produced MySQL dumps, so an older manifest missing

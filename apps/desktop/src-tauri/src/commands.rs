@@ -1023,10 +1023,11 @@ const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// so nothing is sent and the person is told to update the other device.
 /// Not for a connection already checked: its control channel may be read by
 /// `listen_for_pull_requests`.
-pub(crate) async fn check_peer_version(conn: &ls_net::DataChannelConn) -> Result<(), String> {
+/// Returns the protocol the receiver answered with.
+pub(crate) async fn check_peer_version(conn: &ls_net::DataChannelConn) -> Result<u32, String> {
     let ask = ls_net::ControlMessage::Version { protocol: ls_net::PROTOCOL_VERSION };
     match ls_net::request_control(conn, &ask, VERSION_TIMEOUT).await.map_err(|e| e.to_string())? {
-        Some(ls_net::ControlMessage::Version { protocol }) if protocol >= 1 => Ok(()),
+        Some(ls_net::ControlMessage::Version { protocol }) if protocol >= 1 => Ok(protocol),
         other => {
             log::info!("peer didn't answer the protocol version (got {other:?}): an older LocalSync");
             // Closed, not just dropped, so the other device stops waiting.
@@ -1054,9 +1055,10 @@ pub(crate) fn older_sender_error(error: String, sender_protocol: Option<u32>) ->
 /// held_base_commits`). An older sender asks nothing and just sends.
 fn answer_while_receiving(state: &AppState, msg: ls_net::ControlMessage) -> Option<ls_net::ControlMessage> {
     match msg {
-        ls_net::ControlMessage::BaseCheck { project_id, sender_pubkey_hex } => Some(ls_net::ControlMessage::BaseCheckResponse {
-            commits: crate::receiver_session_commands::held_base_commits(state, &sender_pubkey_hex, &project_id),
-        }),
+        ls_net::ControlMessage::BaseCheck { project_id, sender_pubkey_hex } => {
+            let (commits, has_base) = crate::receiver_session_commands::base_check_answer(state, &sender_pubkey_hex, &project_id);
+            Some(ls_net::ControlMessage::BaseCheckResponse { commits, has_base })
+        }
         ls_net::ControlMessage::Version { .. } => Some(ls_net::ControlMessage::Version { protocol: ls_net::PROTOCOL_VERSION }),
         other => {
             log::warn!("receive: unexpected control message from sender before its payload: {other:?}");
@@ -1191,7 +1193,13 @@ pub fn finalize_received_snapshot_tracked(
     // Trust-on-first-use: empty trusted_keys accepts any signature that
     // checks out. Documented MVP behavior (crates/ls-security/src/verify.rs)
     // — a real keyring UI is out of scope here.
-    let verified = ls_security::verify(snapshot, &[]).map_err(|e| e.to_string())?;
+    // A push of only what changed is put back together from this device's
+    // copy of the version it builds on - after its signature checks out.
+    let base = snapshot.manifest.delta.as_ref().and_then(|d| {
+        crate::receiver_session_commands::base_payload(state, &to_hex(&snapshot.manifest.sender_pubkey), snapshot.manifest.project_id.as_deref(), &d.base_commits)
+    });
+    let verified = ls_security::verify_with_base(snapshot, &[], base.as_deref()).map_err(|e| e.to_string())?;
+    drop(base);
     let diff = ls_security::diff_summary(&verified).map_err(|e| e.to_string())?;
     let manifest = verified.snapshot().manifest.clone();
     let snapshot_id = format!("{}@{}", manifest.project_name, manifest.git_commit);
@@ -1220,6 +1228,8 @@ pub fn finalize_received_snapshot_tracked(
     // project) - never affects the diff-review-then-Run gate below, only
     // which session the eventual Run attaches to.
     let outcome = crate::receiver_session_commands::track_received_snapshot(state, &manifest, &snapshot_id, &sender_pubkey_hex)?;
+    // Kept for the next push, which may carry only what changed since this.
+    crate::receiver_session_commands::keep_received_payload(state, outcome.session_id(), &verified.snapshot().payload);
 
     state
         .verified

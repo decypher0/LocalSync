@@ -130,7 +130,7 @@ async fn send(sender: &tauri::AppHandle<tauri::test::MockRuntime>, url: &str, ro
                     ls_net::ControlMessage::Version { .. } => Some(version_reply()),
                     ls_net::ControlMessage::BaseCheck { .. } => {
                         asked = true;
-                        Some(ls_net::ControlMessage::BaseCheckResponse { commits: held.clone() })
+                        Some(ls_net::ControlMessage::BaseCheckResponse { commits: held.clone(), has_base: false })
                     }
                     _ => None,
                 })

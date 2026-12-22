@@ -30,7 +30,7 @@ LocalSync sends a point-in-time copy instead: signed, reviewed by the receiver b
 - **Database included.** A wizard detects connection details from your project's config, lets you browse tables, and dumps MySQL, PostgreSQL or MongoDB.
 - **No Docker setup needed.** Projects without a `docker-compose.yml` get one generated (Java, Node.js, Python, Go).
 - **Three ways to connect:** local network (zero setup), your own relay server, or your Google Drive.
-- **Updates, not resends.** Push an update to one person; they review it, apply it, and can roll back.
+- **Updates, not resends.** Push an update to one person: only the files that changed are sent. They review it, apply it, and can roll back - also when you switched branches, which LocalSync points out to both of you.
 - **Magic links**, auto-update, light and dark themes.
 
 ## Install

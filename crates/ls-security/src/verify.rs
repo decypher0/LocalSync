@@ -54,6 +54,27 @@ pub fn verify(snapshot: Snapshot, trusted_keys: &[[u8; 32]]) -> anyhow::Result<V
     Ok(VerifiedSnapshot(snapshot))
 }
 
+/// [`verify`] for a snapshot that may be a delta (`Manifest::delta`): checks
+/// the signature over the manifest and the payload exactly as they came, and
+/// only then puts the full payload back together from `base_payload` - this
+/// device's own copy of the version the delta builds on - checking every
+/// carried file's fingerprint (`ls_snapshot::expand_delta`). The
+/// `VerifiedSnapshot` holds that full payload, so everything downstream sees
+/// what a full send would have carried; its `signature` is still the one over
+/// the delta. `base_payload` is only asked for when the snapshot is a delta
+/// (`None` then fails with a message saying what to do).
+pub fn verify_with_base(snapshot: Snapshot, trusted_keys: &[[u8; 32]], base_payload: Option<&[u8]>) -> anyhow::Result<VerifiedSnapshot> {
+    let verified = verify(snapshot, trusted_keys)?;
+    let Some(delta) = verified.0.manifest.delta.clone() else { return Ok(verified) };
+    let base = base_payload.ok_or_else(|| {
+        anyhow::anyhow!("This update only carries what changed, and this device no longer has the version it builds on - ask the sender to use Send again.")
+    })?;
+    let mut snapshot = verified.0;
+    snapshot.payload = ls_snapshot::expand_delta(&delta, &snapshot.payload, base)
+        .map_err(|e| anyhow::anyhow!("This update couldn't be put together from the version on this device ({e:#}) - ask the sender to use Send again."))?;
+    Ok(VerifiedSnapshot(snapshot))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +97,7 @@ mod tests {
             database_dumps: vec![],
             externals: Vec::new(),
             project_id: None,
+            delta: None,
         };
 
         let manifest_digest = Sha256::digest(serde_json::to_vec(&manifest).unwrap());
@@ -121,6 +143,53 @@ mod tests {
         let (mut snapshot, _key) = build_signed_snapshot(b"payload bytes".to_vec());
         snapshot.payload = b"tampered bytes!".to_vec();
         assert!(verify(snapshot, &[]).is_err());
+    }
+
+    fn tar_payload(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tb = tar::Builder::new(zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap());
+        for (path, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append_data(&mut h, path, *data).unwrap();
+        }
+        tb.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn signed_with(key: &SigningKey, payload: Vec<u8>) -> Snapshot {
+        let (mut snapshot, _) = build_signed_snapshot(Vec::new());
+        snapshot.manifest.sender_pubkey = key.verifying_key().to_bytes();
+        snapshot.payload = payload;
+        let manifest_digest = Sha256::digest(serde_json::to_vec(&snapshot.manifest).unwrap());
+        let payload_digest = Sha256::digest(&snapshot.payload);
+        let mut message = [0u8; 64];
+        message[..32].copy_from_slice(&manifest_digest);
+        message[32..].copy_from_slice(&payload_digest);
+        snapshot.signature = key.sign(&message).to_bytes();
+        snapshot
+    }
+
+    #[test]
+    fn a_delta_verifies_then_expands_and_a_tampered_carried_list_is_refused() {
+        let key = SigningKey::generate(&mut OsRng);
+        let v1 = tar_payload(&[("app/source/A.java", b"a"), ("db-dumps/app/db.sql", b"dump")]);
+        let v2 = tar_payload(&[("app/source/A.java", b"a2"), ("db-dumps/app/db.sql", b"dump")]);
+        let full = signed_with(&key, v2.clone());
+        let index = ls_snapshot::payload_index(&v1).unwrap();
+        let delta = ls_snapshot::make_delta_with_key(&full, &index, vec!["c1".into()], &key).unwrap();
+
+        let verified = verify_with_base(delta.clone(), &[], Some(&v1)).unwrap();
+        assert_eq!(ls_snapshot::payload_index(&verified.snapshot().payload).unwrap().len(), 2);
+
+        let mut tampered = delta.clone();
+        tampered.manifest.delta.as_mut().unwrap().carried[0].sha256 = "0".repeat(64);
+        assert!(verify_with_base(tampered, &[], Some(&v1)).err().unwrap().to_string().contains("signature"));
+
+        let err = verify_with_base(delta, &[], None).err().unwrap().to_string();
+        assert!(err.contains("Send again"), "{err}");
+        // A full snapshot needs no base.
+        assert!(verify_with_base(full, &[], None).is_ok());
     }
 
     #[test]

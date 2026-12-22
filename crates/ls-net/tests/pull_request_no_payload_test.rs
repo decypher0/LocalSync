@@ -108,7 +108,7 @@ fn only_eight_control_message_variants_exist_and_none_carry_arbitrary_bytes() {
         // Push update's base check: a project id and a public key one way,
         // commit ids back - ids only, no path or bytes.
         ControlMessage::BaseCheck { project_id: "p1".to_string(), sender_pubkey_hex: "ab".repeat(32) },
-        ControlMessage::BaseCheckResponse { commits: Some(vec!["deadbeef".to_string()]) },
+        ControlMessage::BaseCheckResponse { commits: Some(vec!["deadbeef".to_string()]), has_base: false },
         // The protocol version exchange: a number each way.
         ControlMessage::Version { protocol: 1 },
     ];
@@ -123,7 +123,7 @@ fn only_eight_control_message_variants_exist_and_none_carry_arbitrary_bytes() {
             ControlMessage::ConnectionRequest { sender_name: _ } => {}
             ControlMessage::ConnectionResponse { accepted: _ } => {}
             ControlMessage::BaseCheck { project_id: _, sender_pubkey_hex: _ } => {}
-            ControlMessage::BaseCheckResponse { commits: _ } => {}
+            ControlMessage::BaseCheckResponse { .. } => {}
             ControlMessage::Version { protocol: _ } => {}
         }
     }

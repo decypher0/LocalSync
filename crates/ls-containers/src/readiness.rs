@@ -56,7 +56,7 @@ pub struct ProbeOutcome {
     pub duration_ms: u64,
 }
 
-const PROBE_IMAGE: &str = "docker.io/library/busybox";
+pub(crate) const PROBE_IMAGE: &str = "docker.io/library/busybox";
 const DETAILS_MAX: usize = 8 * 1024;
 
 /// Runs the functional probe now, uncached: start a throwaway container with

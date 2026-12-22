@@ -23,10 +23,39 @@ const UpdateFlow = (() => {
     return `Update received (${n} file${n === 1 ? "" : "s"} changed)`;
   }
 
-  /** What apply_received_update gets as `db_choice`: asked only when the dump changed, Keep by default. */
+  /** Whether Apply asks about the database: the dump changed, or the update is from another branch. */
+  const asksDb = (update) => !!update && (update.ask_db !== undefined ? !!update.ask_db : !!update.db_changed);
+
+  /** What apply_received_update gets as `db_choice`: asked only when asksDb, Keep by default. */
   function dbChoice(update, picked) {
-    if (!update || !update.db_changed) return null;
+    if (!asksDb(update)) return null;
     return picked === "replace" ? "replace" : "keep";
+  }
+
+  /** The banner lines for an update from another branch (or a rewritten history), one per folder. */
+  function branchLines(update) {
+    const list = (update && update.branch_switches) || [];
+    const several = list.length > 1;
+    return list.map((b) => {
+      const name = several ? `${b.folder}: ` : "";
+      return b.from === b.to ? `${name}the history of ${b.from} was rewritten` : `${name}branch changed: ${b.from} → ${b.to}`;
+    });
+  }
+
+  /** The database question's wording: a branch switch never touches the data the current version runs on. */
+  function dbOptions(update) {
+    if (update && (update.branch_switches || []).length) {
+      return {
+        legend: update.db_changed ? "This update is from another branch, and the sender's database changed." : "This update is from another branch.",
+        keep: "Keep my data - the new version runs on a copy of it. Rolling back returns to your data as it is now.",
+        replace: "Use the sender's database - imported fresh. Your current data stays for rolling back.",
+      };
+    }
+    return {
+      legend: "The sender's database changed.",
+      keep: "Keep my data",
+      replace: `Replace with sender's database (my local data is lost). ${REPLACE_WARNING}`,
+    };
   }
 
   /** The last `max` non-empty lines of `text`. */
@@ -52,13 +81,17 @@ const UpdateFlow = (() => {
     if (!u) return { show: false };
     const running = !!u.previous_running;
     const failed = splitError(s.updateError);
+    const branches = branchLines(u);
     return {
       show: true,
       headline: headline(s.diff),
+      branches,
+      branchNote: branches.length ? "The sender's copy replaces this one rather than building on it." : "",
+      db: dbOptions(u),
       note: running
         ? "The version that's running now keeps running until you apply this."
         : "Review what changed, then run the new version.",
-      askDb: !!u.db_changed,
+      askDb: asksDb(u),
       choice: dbChoice(u, s.updateDbChoice),
       action: s.updateBusy === "apply" ? (running ? "Restarting…" : "Starting…") : running ? "Apply & restart" : "Run",
       busy: !!s.updateBusy,
@@ -71,7 +104,7 @@ const UpdateFlow = (() => {
     };
   }
 
-  return { filesChanged, headline, dbChoice, logTail, splitError, panelModel, REPLACE_WARNING };
+  return { filesChanged, headline, asksDb, dbChoice, branchLines, dbOptions, logTail, splitError, panelModel, REPLACE_WARNING };
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = UpdateFlow;
@@ -200,12 +233,17 @@ if (typeof window !== "undefined" && window.__TAURI__) {
         return;
       }
       slot.innerHTML = `<section class="lsv-panel"><div class="lsv-panel-title">${escapeHtml(m.headline)}</div><div class="lsv-armed">
+        ${
+          m.branches.length
+            ? `<div id="up-branch">${m.branches.map((l) => `<p class="lsv-small" style="font-weight:600">${escapeHtml(l)}</p>`).join("")}<p class="lsv-muted lsv-small">${escapeHtml(m.branchNote)}</p></div>`
+            : ""
+        }
         <p class="lsv-small">${escapeHtml(m.note)}</p>
         ${
           m.askDb
-            ? `<fieldset class="lsv-field" id="up-db"><legend class="lsv-small">The sender's database changed.</legend>
-                <label class="lsv-small"><input type="radio" name="up-db" value="keep" ${m.choice === "keep" ? "checked" : ""}> Keep my data</label>
-                <label class="lsv-small"><input type="radio" name="up-db" value="replace" ${m.choice === "replace" ? "checked" : ""}> Replace with sender's database (my local data is lost). ${escapeHtml(UpdateFlow.REPLACE_WARNING)}</label>
+            ? `<fieldset class="lsv-field" id="up-db"><legend class="lsv-small">${escapeHtml(m.db.legend)}</legend>
+                <label class="lsv-small"><input type="radio" name="up-db" value="keep" ${m.choice === "keep" ? "checked" : ""}> ${escapeHtml(m.db.keep)}</label>
+                <label class="lsv-small"><input type="radio" name="up-db" value="replace" ${m.choice === "replace" ? "checked" : ""}> ${escapeHtml(m.db.replace)}</label>
               </fieldset>`
             : ""
         }

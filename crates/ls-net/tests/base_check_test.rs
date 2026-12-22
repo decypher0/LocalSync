@@ -33,7 +33,7 @@ fn base_check() -> ControlMessage {
 fn answer_with(held: Option<Vec<String>>) -> impl FnMut(ControlMessage) -> Option<ControlMessage> {
     move |msg| match msg {
         ControlMessage::BaseCheck { project_id, .. } if project_id == "s-1" => {
-            Some(ControlMessage::BaseCheckResponse { commits: held.clone() })
+            Some(ControlMessage::BaseCheckResponse { commits: held.clone(), has_base: false })
         }
         _ => None,
     }
@@ -60,7 +60,7 @@ async fn a_receiver_answers_the_base_check_and_then_gets_the_payload() {
     assert_eq!(received, data);
     assert_eq!(
         sender.await.unwrap(),
-        Some(ControlMessage::BaseCheckResponse { commits: Some(vec!["c1".into(), "c2".into()]) })
+        Some(ControlMessage::BaseCheckResponse { commits: Some(vec!["c1".into(), "c2".into()]), has_base: false })
     );
 }
 
@@ -78,7 +78,7 @@ async fn a_receiver_with_no_such_project_says_so() {
     let conn = connect_as_receiver(&url, &room).await.expect("receiver connects");
     let received = receive_payload_answering(&conn, |_, _| {}, answer_with(None)).await.expect("receive");
     assert_eq!(received, b"full");
-    assert_eq!(sender.await.unwrap(), Some(ControlMessage::BaseCheckResponse { commits: None }));
+    assert_eq!(sender.await.unwrap(), Some(ControlMessage::BaseCheckResponse { commits: None, has_base: false }));
 }
 
 #[tokio::test]

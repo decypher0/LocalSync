@@ -800,7 +800,10 @@
     s.pushSelection ||= new Set();
     // Only the diff, to the last-known device: pushUpdateToDevices finds it on
     // the network or falls back to a fresh code, like Send again.
-    CompatCheck.gate(s.id, () => pushUpdateToDevices(s, [key]).finally(refreshPushStatus));
+    // From another branch: the sender confirms replacing the device's copy first.
+    ChangesPanel.confirmPush(CompatCheck.slot(s.id), V.pushStatus, () =>
+      CompatCheck.gate(s.id, () => pushUpdateToDevices(s, [key]).finally(refreshPushStatus))
+    );
   }
 
   // LAN discovery for the running sender page's Devices panel.

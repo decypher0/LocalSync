@@ -209,6 +209,48 @@ pub async fn volume_remove_unused(name: &str) -> Result<()> {
     ensure_success(&output, "podman volume rm")
 }
 
+/// Copies everything in database volume `from` into a new volume `to`
+/// (replacing an unused `to` left by an earlier attempt), so an update can run
+/// on a copy of the receiver's data while `from` stays exactly as it was for
+/// Roll back. Done in a throwaway container of the image the readiness check
+/// already pulls, under the same memory limit and with no network: `podman
+/// volume export` isn't available to the remote client Windows and macOS use.
+/// Neither volume may be in use (the version on `from` is stopped first).
+pub async fn volume_copy(from: &str, to: &str) -> Result<()> {
+    if volume_exists(to).await.unwrap_or(false) {
+        volume_remove_unused(to).await.context("removing an earlier copy")?;
+    }
+    let output = command("podman").args(["volume", "create", to]).stdin(Stdio::null()).output().await.context("running podman volume create")?;
+    ensure_success(&output, "podman volume create")?;
+    let output = command("podman")
+        .args([
+            "run",
+            "--rm",
+            "--memory",
+            "1g",
+            "--network",
+            "none",
+            "--pull=missing",
+            "-v",
+            &format!("{from}:/from:ro"),
+            "-v",
+            &format!("{to}:/to"),
+            crate::readiness::PROBE_IMAGE,
+            "sh",
+            "-c",
+            "cp -a /from/. /to/",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("running the volume copy container")?;
+    if let Err(e) = ensure_success(&output, "copying the database volume") {
+        let _ = volume_remove_unused(to).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// `podman rmi` *without* `-f`: refused for an image a container uses.
 pub async fn image_remove(id: &str) -> Result<()> {
     let output = command("podman").args(["rmi", id]).stdin(Stdio::null()).output().await.context("running podman rmi")?;

@@ -142,7 +142,15 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
 /// longer read what this build sends (as with `Manifest::project_id`, which
 /// an older receiver drops and then fails the signature on). Builds from
 /// before version 1 never answer the question at all.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2: a push may carry `FolderInfo::branch_switch` and a delta
+/// payload (`Manifest::delta`), and `BaseCheckResponse` says whether the
+/// receiver keeps a copy to build a delta onto (`has_base`). A sender only
+/// sends those to a receiver that answered 2 or more; to a version-1 one it
+/// sends what version 1 did.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// The first [`PROTOCOL_VERSION`] that reads branch switches and deltas.
+pub const PROTOCOL_DELTA: u32 = 2;
 
 /// Ceiling on how long each side waits for ICE gathering to fully complete
 /// before sending its SDP anyway (see the module doc comment on "ICE
@@ -304,7 +312,14 @@ pub enum ControlMessage {
     /// per-folder commits (`Manifest::folders` order) of the version it holds
     /// for that project, `None` if it has no such session. Only ids the
     /// sender itself produced - nothing of the receiver's.
-    BaseCheckResponse { commits: Option<Vec<String>> },
+    /// `has_base`: it also keeps that version's payload, so a delta onto it
+    /// ([`PROTOCOL_DELTA`]) can be put together. An older receiver doesn't
+    /// send it (false).
+    BaseCheckResponse {
+        commits: Option<Vec<String>>,
+        #[serde(default)]
+        has_base: bool,
+    },
     /// Both ways, before a payload: the sender asks with its
     /// [`PROTOCOL_VERSION`], the receiver answers with its own. A receiver
     /// that never answers is from before version 1. Only a number.

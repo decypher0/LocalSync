@@ -116,7 +116,7 @@ async fn push_to_receiver_holding(
             ls_net::ControlMessage::Version { .. } => Some(ls_net::ControlMessage::Version { protocol: ls_net::PROTOCOL_VERSION }),
             ls_net::ControlMessage::BaseCheck { project_id, sender_pubkey_hex } => {
                 asked = Some((project_id, sender_pubkey_hex));
-                Some(ls_net::ControlMessage::BaseCheckResponse { commits: Some(held.clone()) })
+                Some(ls_net::ControlMessage::BaseCheckResponse { commits: Some(held.clone()), has_base: false })
             }
             _ => None,
         })

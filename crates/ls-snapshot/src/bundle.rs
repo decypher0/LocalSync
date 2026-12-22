@@ -876,6 +876,24 @@ pub fn commit_exists(project_root: &Path, commit: &str) -> bool {
     git_bytes(project_root, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
 }
 
+/// The branch `project_root` has checked out, or `detached HEAD at <short
+/// commit>` when no branch is. Only read, never changed.
+pub fn current_branch(project_root: &Path) -> Result<String> {
+    let name = git_text(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
+    if name != "HEAD" {
+        return Ok(name);
+    }
+    let short = git_text(project_root, &["rev-parse", "--short", "HEAD"])?.trim().to_string();
+    Ok(format!("detached HEAD at {short}"))
+}
+
+/// True if `ancestor` is `descendant` or one of its ancestors - the history
+/// moved forward from it rather than to somewhere else. False for a commit
+/// that isn't in the repository.
+pub fn is_ancestor(project_root: &Path, ancestor: &str, descendant: &str) -> bool {
+    ancestor == descendant || git_bytes(project_root, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
+}
+
 /// One file that differs between two commits of a folder.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChangedFile {

@@ -99,3 +99,21 @@ test("a new file over 25 MB is listed as too large, with no tick box", () => {
   assert.match(h, /Added · too large, not included/);
   assert.doesNotMatch(h, /data-change-file="dump\.bin"/, "nothing to tick");
 });
+
+test("a folder on another branch says the push replaces the device's copy, and Push update asks first", () => {
+  const c = changes({ folders: [folder({ branch_switch: { from: "A", to: "B" }, files: [file("x.java", "modified")] })] });
+  const m = CP.model(c);
+  assert.match(m.folders[0].notes[0], /Now on branch B; Alice has A\. Push update replaces their copy with B/);
+  const q = CP.confirmModel(c);
+  assert.equal(q.title, "Replace Alice's copy?");
+  assert.deepEqual(q.lines, ["A → B"]);
+  assert.match(CP.confirmHtml(q), /Send as replacement/);
+
+  const rewritten = changes({ folders: [folder({ branch_switch: { from: "main", to: "main" } })] });
+  assert.match(CP.model(rewritten).folders[0].notes[0], /history of main was rewritten/);
+  assert.equal(CP.confirmModel(changes({ folders: [folder({})] })), null, "moving forward asks nothing");
+
+  let went = false;
+  CP.confirmPush(null, changes({ folders: [folder({})] }), () => (went = true));
+  assert.equal(went, true, "no switch: straight on");
+});

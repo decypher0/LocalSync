@@ -32,7 +32,7 @@ fn manifest(title: &str, commit: &str, project_id: Option<&str>, key: [u8; 32]) 
         services: vec![],
         sender_pubkey: key,
         created_at: time::OffsetDateTime::now_utc(),
-        folders: vec![ls_snapshot::FolderInfo { name: title.to_string(), git_commit: commit.to_string(), git_parent_commit: None }],
+        folders: vec![ls_snapshot::FolderInfo { name: title.to_string(), git_commit: commit.to_string(), git_parent_commit: None, branch_switch: None }],
         database_dumps: vec![ls_snapshot::DatabaseDumpEntry {
             folder: title.to_string(),
             schema: "appdb".to_string(),
@@ -42,6 +42,7 @@ fn manifest(title: &str, commit: &str, project_id: Option<&str>, key: [u8; 32]) 
         }],
         externals: Vec::new(),
         project_id: project_id.map(String::from),
+        delta: None,
     }
 }
 

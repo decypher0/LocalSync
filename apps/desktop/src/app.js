@@ -3004,6 +3004,11 @@ async function runTransfer(session, tr) {
       if (result.full_reason) {
         tr.resultText = `Sent in full (${result.full_reason}) as ${result.snapshot_id}`;
         $("send-push-status").textContent = `Sent in full to ${tr.deviceName} (${result.full_reason}).`;
+      } else if (result.changed_only) {
+        const { sent_files: n, unchanged_files: kept } = result.changed_only;
+        const files = (k) => `${k} file${k === 1 ? "" : "s"}`;
+        tr.resultText = `Sent only what changed (${files(n)}; ${files(kept)} unchanged reused on their side) as ${result.snapshot_id}`;
+        $("send-push-status").textContent = `Sent only what changed to ${tr.deviceName}: ${files(n)}.`;
       }
     }
   } catch (err) {

@@ -28,6 +28,7 @@ const ChangesPanel = (() => {
     const sentBefore = !!changes.last_device_key;
     const folders = (changes.folders || []).map((f) => {
       const notes = [];
+      if (f.branch_switch) notes.push(branchNote(f.branch_switch, changes.last_device_name));
       if (f.base_gone) notes.push("The version last sent is no longer in git - Push update sends this folder in full.");
       else if (f.not_sent && sentBefore) notes.push("Not sent to this device yet.");
       if (f.dump_changed) notes.push("Database dump exported again.");
@@ -48,6 +49,70 @@ const ChangesPanel = (() => {
     else if (changes.changed && !shown.length) message = "Committed since the last send - no file changes.";
     else if (!changes.changed) message = "No changes since the last send.";
     return { title, message, folders: folders.length > 1 ? shown : shown.map((f) => ({ ...f, name: "" })) };
+  }
+
+  /** What a folder's branch switch means for the device it was last sent to. */
+  function branchNote(sw, deviceName) {
+    const who = deviceName || "The device";
+    return sw.from === sw.to
+      ? `The history of ${sw.from} was rewritten (reset or rebase) since the last send. Push update replaces ${who}'s copy instead of building on it.`
+      : `Now on branch ${sw.to}; ${who} has ${sw.from}. Push update replaces their copy with ${sw.to} instead of building on it.`;
+  }
+
+  /**
+   * The question Push update asks first when a folder moved to another branch
+   * (or rewrote its history) since the last send - null when none did.
+   */
+  function confirmModel(changes) {
+    const switched = ((changes && changes.folders) || []).filter((f) => f.branch_switch);
+    if (!switched.length) return null;
+    const who = changes.last_device_name || "the device";
+    const several = (changes.folders || []).length > 1;
+    return {
+      title: `Replace ${who}'s copy?`,
+      lines: switched.map((f) => {
+        const { from, to } = f.branch_switch;
+        const name = several ? `${folderName(f.path)}: ` : "";
+        return from === to ? `${name}${from}, with its history rewritten` : `${name}${from} → ${to}`;
+      }),
+      note: `${who} gets this version as it is on your side, replacing theirs. They're asked about their database before it runs, and can roll back.`,
+    };
+  }
+
+  function confirmHtml(m) {
+    if (!m) return "";
+    return `<section class="lsv-panel" data-branch-confirm><div class="lsv-panel-title">${esc(m.title)}</div>${m.lines
+      .map((l) => `<p class="lsv-small" style="font-weight:600">${esc(l)}</p>`)
+      .join("")}<p class="lsv-muted lsv-small">${esc(m.note)}</p>
+      <div class="lsv-inline-row" style="display:flex;gap:8px;margin-top:6px">
+        <button type="button" class="lsv-btn lsv-btn-small lsv-btn-primary" data-branch-confirm-go>Send as replacement</button>
+        <button type="button" class="lsv-btn lsv-btn-small" data-branch-confirm-cancel>Cancel</button></div></section>`;
+  }
+
+  /**
+   * Push update's first step: if `changes` names a branch switch, asks right
+   * before `anchor` and calls `proceed()` only on "Send as replacement";
+   * otherwise calls it straight away.
+   */
+  function confirmPush(anchor, changes, proceed) {
+    const m = confirmModel(changes);
+    if (!m || !anchor) return proceed();
+    let box = document.getElementById("sp-branch-confirm");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "sp-branch-confirm";
+      box.style.margin = "8px 0";
+    }
+    anchor.before(box);
+    box.innerHTML = confirmHtml(m);
+    box.onclick = (e) => {
+      if (e.target.closest("[data-branch-confirm-go]")) {
+        box.innerHTML = "";
+        proceed();
+      } else if (e.target.closest("[data-branch-confirm-cancel]")) {
+        box.innerHTML = "";
+      }
+    };
   }
 
   function html(m, errorText) {
@@ -103,7 +168,7 @@ const ChangesPanel = (() => {
     };
   }
 
-  return { model, html, render, MAX_LINES };
+  return { model, html, render, branchNote, confirmModel, confirmHtml, confirmPush, MAX_LINES };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
