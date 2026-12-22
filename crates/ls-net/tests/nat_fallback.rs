@@ -150,6 +150,26 @@ fn expected_sha256_hex(n: usize) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The `nat_peer` example. Cargo puts it in `<target>/<profile>/examples/`,
+/// but where this test binary lives depends on the Cargo version
+/// (`<profile>/deps/`, or deeper under `<profile>/build/` with the newer
+/// build-dir layout), so look in every folder above it first - which also
+/// covers a CARGO_TARGET_DIR outside the workspace - then in the
+/// workspace's own `target/`.
+fn nat_peer_bin() -> std::path::PathBuf {
+    let names = ["nat_peer", "nat_peer.exe"];
+    let exe = std::env::current_exe().unwrap();
+    let workspace_target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let profiles = ["debug", "release"].map(|p| workspace_target.join(p));
+    exe.ancestors()
+        .skip(1)
+        .map(std::path::Path::to_path_buf)
+        .chain(profiles)
+        .flat_map(|dir| names.map(|name| dir.join("examples").join(name)))
+        .find(|candidate| candidate.is_file())
+        .expect("nat_peer example not built - run: cargo build --example nat_peer -p ls-net")
+}
+
 /// The last `RESULT=...` line of a peer's stdout, or a panic dumping the
 /// full stdout/stderr for debugging.
 fn extract_result(label: &str, stdout: &str, stderr: &str) -> String {
@@ -170,15 +190,8 @@ async fn direct_path_blocked_turn_rescues_transfer() {
         return;
     }
 
-    // Next to this test binary (<target>/debug/deps/), so a CARGO_TARGET_DIR
-    // outside the workspace works too.
-    let exe = std::env::current_exe().unwrap();
-    let nat_peer = exe.parent().and_then(|deps| deps.parent()).unwrap().join("examples/nat_peer");
+    let nat_peer = nat_peer_bin();
     let nat_peer = nat_peer.to_str().unwrap();
-    assert!(
-        std::path::Path::new(nat_peer).exists(),
-        "nat_peer example not built - run: cargo build --example nat_peer -p ls-net"
-    );
 
     let signaling_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/signaling-server");
 
